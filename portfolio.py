@@ -423,6 +423,21 @@ def snapshot(include_history, exclude=(), pid=None):
     fx = {"DKK": 1.0, **{c: q["price"] for c, q in fx_quotes.items() if q}}
     fx_prev = {"DKK": 1.0, **{c: q["prev_close"] or q["price"] for c, q in fx_quotes.items() if q}}
 
+    # Daily exchange rates back to the oldest foreign purchase, to split P/L into stock and currency.
+    buy_dates = [date.fromisoformat(l["date"]) for n, p in held.items() for l in p["lots"]
+                 if l["date"] and (quotes.get(tickers[n]) or {}).get("currency", "DKK") != "DKK"]
+    fx_hist = {}
+    if buy_dates:
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            fx_hist = dict(zip(ccys, ex.map(_safe(lambda c: fetch_history(fx_symbol(c), min(buy_dates))), ccys)))
+
+    def rate_on(ccy, d):
+        """Closing rate on the purchase day (or the last day before it); today's rate for today."""
+        if d >= date.today() or not fx_hist.get(ccy):
+            return fx.get(ccy)
+        days = [k for k in fx_hist[ccy] if k <= d]
+        return fx_hist[ccy][max(days)] if days else fx.get(ccy)
+
     rows = []
     for name, p in held.items():
         sym = tickers[name]
@@ -455,6 +470,18 @@ def snapshot(include_history, exclude=(), pid=None):
                 row["value_prev"] = ((p["shares"] - new_qty) * q["prev_close"] * fx_prev[q["currency"]]
                                      + new_cost)
             row["fx"] = rate
+            # Currency effect: the purchase amount in the stock's own currency, valued at today's rate
+            # instead of the rate on each purchase day. Stock effect is the price move at today's rate.
+            # What is left of the P/L is fees.
+            buys = [l for l in p["lots"] if l["date"] and l["price"]]
+            native = sum(l["qty"] * l["price"] for l in buys)
+            if q["currency"] != "DKK" and row["avg_native"] and native:
+                rates = [rate_on(q["currency"], date.fromisoformat(l["date"])) for l in buys]
+                if all(rates):
+                    fx_buy = sum(l["qty"] * l["price"] * r for l, r in zip(buys, rates)) / native
+                    row["fx_buy"] = fx_buy
+                    row["fx_effect"] = p["shares"] * row["avg_native"] * (rate - fx_buy)
+                    row["stock_effect"] = p["shares"] * (q["price"] - row["avg_native"]) * rate
         else:
             warnings.append(f"No live price for {name} ({sym}).")
         rows.append(row)
@@ -480,6 +507,7 @@ def snapshot(include_history, exclude=(), pid=None):
         "realised_total": sum(p["realised"] for p in positions.values()),
         "dividends_total": sum(p["dividends"] for p in positions.values()),
         "fx": fx,
+        "fx_prev": fx_prev,
         "warnings": warnings,
         "transactions": [{**t, "date": t["date"].isoformat()} for t in reversed(txs)],
     }

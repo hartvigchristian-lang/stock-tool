@@ -85,6 +85,10 @@ button:hover { background: var(--wash); }
 .up { color: var(--up); } .down { color: var(--down); }
 .grid2 { display: grid; grid-template-columns: 1.6fr 1fr; gap: 12px; margin-bottom: 12px; }
 @media (max-width: 860px) { .grid2 { grid-template-columns: 1fr; } }
+.fxbar { display: flex; flex-wrap: wrap; gap: 6px 18px; align-items: baseline; font-size: 13px; color: var(--muted); margin: -2px 2px 12px; }
+.fxbar b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+.fxbar b.up { color: var(--up); } .fxbar b.down { color: var(--down); }
+.fxbar:empty { display: none; }
 @media (max-width: 520px) { .kpis { grid-template-columns: 1fr 1fr; gap: 8px; } .kpis > :last-child { grid-column: 1 / -1; } .kpis .value { font-size: 22px; } main { padding-left: 16px; padding-right: 16px; } }
 .legend { display: flex; gap: 16px; font-size: 13px; color: var(--text-2); margin: -4px 0 8px; }
 .swatch { display: inline-block; width: 12px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 6px; }
@@ -233,6 +237,7 @@ input.incl { width: 15px; height: 15px; cursor: pointer; accent-color: var(--ser
     <div class="card kpi"><div class="label">Realised + dividends</div><div class="value" id="k-real">–</div><div class="sub" id="k-real-sub"></div></div>
     <div class="card kpi"><div class="label">Overall result</div><div class="value" id="k-total">–</div><div class="sub" id="k-total-sub"></div></div>
   </section>
+  <div class="fxbar" id="fxbar"></div>
 
   <section class="grid2">
     <div class="card">
@@ -359,6 +364,7 @@ input.incl { width: 15px; height: 15px; cursor: pointer; accent-color: var(--ser
 const $ = s => document.querySelector(s);
 const nf0 = new Intl.NumberFormat('da-DK', { maximumFractionDigits: 0 });
 const nf2 = new Intl.NumberFormat('da-DK', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const nf4 = new Intl.NumberFormat('da-DK', { minimumFractionDigits: 4, maximumFractionDigits: 4 });
 const kr = v => v == null ? '–' : nf0.format(v) + ' kr.';
 const signed = (v, f = nf0) => v == null ? '–' : (v > 0 ? '+' : v < 0 ? '−' : '') + f.format(Math.abs(v));
 const pct = v => v == null || !isFinite(v) ? '–' : signed(v * 100, nf2) + ' %';
@@ -575,6 +581,8 @@ function render() {
   const netInvested = cost - realised - dividends;
   setDelta('#k-total', overall, `${arrow(overall)}${pct(netInvested ? overall / netInvested : null)} on net invested ${kr(netInvested)}`);
 
+  renderFx(rs);
+
   $('#warnings').innerHTML = data.warnings.length
     ? `<div class="warn"><b>Check config.json</b><ul>${data.warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul></div>` : '';
 
@@ -588,6 +596,23 @@ function render() {
   renderHistory();
   renderSignals(rs);
   renderTxs();
+}
+
+// ---------- exchange rates
+function renderFx(rs) {
+  const held = [...new Set(rs.map(r => r.q.currency).filter(c => c && c !== 'DKK' && data.fx?.[c]))].sort();
+  if (!held.length) { $('#fxbar').innerHTML = ''; return; }
+  const items = held.map(c => {
+    const now = data.fx[c], before = data.fx_prev?.[c];
+    const ch = before ? now / before - 1 : null;
+    return `<span>${c}/DKK <b>${nf4.format(now)}</b> <span class="${cls(ch)}">${arrow(ch)}${pct(ch)}</span></span>`;
+  });
+  const fxRows = rs.filter(r => r.fx_effect != null);
+  if (fxRows.length) {
+    const eff = fxRows.reduce((a, r) => a + r.fx_effect, 0);
+    items.push(`<span title="What the exchange rates have added or taken since you bought, on the holdings in a foreign currency">Currency effect since purchase <b class="${cls(eff)}">${signed(eff)} kr.</b></span>`);
+  }
+  $('#fxbar').innerHTML = items.join('');
 }
 
 // ---------- technical signals
@@ -1379,6 +1404,8 @@ function openDetail(sym) {
       ${stat('Day high', n2(d.day_high))}${stat('Day low', n2(d.day_low))}
       ${stat('Volume', vol(d.volume))}${stat('52-week range', `${n2(d.low52)} – ${n2(d.high52)}`)}
       ${stat('Your shares', nf0.format(r.shares))}${stat('Your P/L', `<span class="${cls(r.pl)}">${signed(r.pl)} kr. (${pct(r.plPct)})</span>`)}
+      ${r.fx_effect != null ? stat('From the share price', `<span class="${cls(r.stock_effect)}">${signed(r.stock_effect)} kr.</span>`)
+        + stat(`From ${esc(ccy)}/DKK`, `<span class="${cls(r.fx_effect)}">${signed(r.fx_effect)} kr.</span><div class="sym">${nf4.format(r.fx_buy)} → ${nf4.format(r.fx)}</div>`) : ''}
     </div>
     <div><h3>Last 3 months</h3><div id="sd-chart"></div></div>
     <div><h3>Recent days (${esc(ccy)})</h3><table><thead><tr><th>Day</th><th>Open</th><th class="hide-sm">High</th><th class="hide-sm">Low</th><th>Close</th><th>Change</th></tr></thead><tbody>${dayRows}</tbody></table></div>
