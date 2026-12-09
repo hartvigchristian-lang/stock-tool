@@ -198,6 +198,26 @@ _cache = {}
 _cache_lock = threading.Lock()
 
 
+def _get_json(url, tries=3):
+    """GET a Yahoo JSON endpoint. Network hiccups (timeouts, dropped connections) are retried,
+    switching between Yahoo's two API hosts, so one bad connection doesn't leave a stock without a price."""
+    hosts = ["query1.finance.yahoo.com", "query2.finance.yahoo.com"]
+    for attempt in range(tries):
+        u = url
+        for h in hosts:
+            u = u.replace(h, hosts[attempt % 2])
+        try:
+            with urllib.request.urlopen(urllib.request.Request(u, headers=UA), timeout=12) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code not in (429, 500, 502, 503, 504) or attempt == tries - 1:
+                raise
+        except (urllib.error.URLError, TimeoutError, OSError):
+            if attempt == tries - 1:
+                raise
+        time.sleep(1.5 * (attempt + 1))
+
+
 def _yahoo_chart(symbol, rng, interval, ttl):
     key = (symbol, rng, interval)
     with _cache_lock:
@@ -206,8 +226,7 @@ def _yahoo_chart(symbol, rng, interval, ttl):
             return hit[1]
     url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol)}"
            f"?range={rng}&interval={interval}")
-    with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=10) as r:
-        data = json.load(r)["chart"]["result"][0]
+    data = _get_json(url)["chart"]["result"][0]
     with _cache_lock:
         _cache[key] = (time.time(), data)
     return data
@@ -260,8 +279,7 @@ def _yahoo_search(query, news_count):
             return hit[1]
     url = ("https://query2.finance.yahoo.com/v1/finance/search?q=" + urllib.parse.quote(query)
            + f"&quotesCount=1&newsCount={news_count}")
-    with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=10) as r:
-        data = json.load(r)
+    data = _get_json(url)
     with _cache_lock:
         _cache[key] = (time.time(), data)
     return data
