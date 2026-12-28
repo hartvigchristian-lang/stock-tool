@@ -90,3 +90,38 @@ jobs:
           done
           if [ "$busy" = 1 ]; then echo "A newer update is already queued or running."; exit 0; fi
           gh workflow run update.yml -R "$GITHUB_REPOSITORY" --ref main
+
+  backup:
+    # Safety net on a separate machine. If the machine running "next" dies while it waits, this
+    # one notices that no newer update has started and starts it, so prices never stay frozen.
+    needs: [build, deploy]
+    # Also when the build itself failed, so one bad run does not end the chain.
+    if: always() && needs.build.result != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      actions: write
+    steps:
+      - name: Start the next update if nobody else did
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          market() { [ "$(date -u +%u)" -le 5 ] && [ "$(date -u +%-H)" -ge 7 ] && [ "$(date -u +%-H)" -lt 21 ]; }
+          newer() {   # newest update after this one: "id,status,created", or nothing
+            gh run list -R "$GITHUB_REPOSITORY" -w update.yml -L 20 --json status,databaseId,createdAt \
+              --jq '[.[] | select(.databaseId > ${{ github.run_id }})][0] // empty | "\(.databaseId),\(.status),\(.createdAt)"'
+          }
+          # "next" should have started an update after 9 minutes (market hours) or 55 minutes.
+          for m in $(seq 1 65); do sleep 60; if market && [ "$m" -ge 16 ]; then break; fi; done
+          r=$(newer)
+          if [ -n "$r" ]; then
+            id=${r%%,*}; rest=${r#*,}; st=${rest%%,*}
+            if [ "$st" = "in_progress" ] || [ "$st" = "completed" ]; then echo "Update $id is on it."; exit 0; fi
+            # Still waiting in the queue: give it 10 more minutes, then replace it.
+            sleep 600
+            st=$(gh run view "$id" -R "$GITHUB_REPOSITORY" --json status --jq .status)
+            if [ "$st" = "in_progress" ] || [ "$st" = "completed" ]; then echo "Update $id is on it."; exit 0; fi
+            gh run cancel "$id" -R "$GITHUB_REPOSITORY" || true
+          fi
+          echo "No newer update is running. Starting one."
+          gh workflow run update.yml -R "$GITHUB_REPOSITORY" --ref main
