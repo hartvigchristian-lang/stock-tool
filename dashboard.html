@@ -312,6 +312,7 @@ input.incl { accent-color: var(--accent); }
 .warn { border-radius: 16px; }
 
 /* Tax per year */
+.rebuy { padding-top: 10px; font-size: 13px; line-height: 1.5; text-align: left; white-space: normal; max-width: min(620px, calc(100vw - 72px)); }
 .tax-t { margin-top: 12px; }
 .tax-t th { cursor: default; }
 .tax-t td:first-child { white-space: normal; min-width: 170px; }
@@ -1444,7 +1445,16 @@ function analystCell(r) {
 
 // One sub-row per purchase. Sold shares are taken from the oldest buys first (FIFO) for this view only;
 // the totals, average cost and tax figures use the average-cost method.
+const canOpen = r => (r.lots || []).length > 1 || !!r.rebuy;
+// Sold and bought back: the row shows the first price, this shows the rebuy price that tax uses.
+function rebuyNote(r) {
+  const b = r.rebuy, ccy = r.q.currency || '', day = d => new Date(d).toLocaleDateString('da-DK');
+  const orig = b.avg_native && ccy !== 'DKK' ? ` (${nf2.format(b.avg_native)} ${esc(ccy)})` : '';
+  return `<div class="rebuy">Sold ${day(b.sold)}, bought back ${day(b.date)} at <b>${nf2.format(b.avg)} kr.</b>${orig ? orig + '.' : ''} Tax is worked out from this price.${
+    b.extra > 1e-9 ? `<br>Your purchase price ${nf2.format(r.avg)} kr. = ${nf0.format(b.back)} shares at ${nf2.format(b.price)} + ${nf0.format(b.extra)} extra at ${nf2.format(b.extra_cost / b.extra)}.` : ''}</div>`;
+}
 function lotRows(r) {
+  if (r.lots.length < 2) return `<tr class="lots"><td colspan="14">${rebuyNote(r)}</td></tr>`;
   const pps = r.value / r.shares;                 // DKK per share now
   const ccy = r.q.currency || '';
   const lots = r.lots.slice().sort((a, b) => (a.date || '') < (b.date || '') ? -1 : 1);
@@ -1465,7 +1475,7 @@ function lotRows(r) {
       <td class="${cls(pl)}">${sold || !costLeft ? '–' : arrow(pl) + pct(pl / costLeft)}</td>
     </tr>`;
   }).join('');
-  return `<tr class="lots"><td colspan="14"><table class="lot-table">
+  return `<tr class="lots"><td colspan="14">${r.rebuy ? rebuyNote(r) : ''}<table class="lot-table">
     <thead><tr><th style="text-align:left">Bought</th><th>Shares</th><th>Still held</th><th>Price</th><th>Cost/sh. (DKK, incl. fees)</th>
       <th>Cost (DKK)</th><th>Value now</th><th>P/L</th><th>P/L %</th></tr></thead>
     <tbody>${rows}</tbody></table>
@@ -1488,20 +1498,20 @@ function renderHoldings(rs, total) {
     lastPrices[r.symbol] = q.price;
     return `<tr class="${r.excluded ? 'excluded' : ''}">
       <td><input type="checkbox" class="incl" data-n="${esc(r.name)}" ${r.excluded ? '' : 'checked'} aria-label="Include ${esc(r.name)}"></td>
-      <td>${(r.lots || []).length > 1 ? `<button class="lot-toggle" data-n="${esc(r.name)}" aria-expanded="${openLots.has(r.name)}" title="Show each purchase">${openLots.has(r.name) ? '▾' : '▸'}</button>` : ''}<button class="nm" data-s="${esc(r.symbol)}" title="Price details and news">${esc(r.name)}</button><span class="sym">${esc(r.symbol)}<span class="exch">${q.exchange ? ' · ' + esc(q.exchange) : ''}${(r.lots || []).length > 1 ? ` · ${r.lots.length} buys` : ''}</span></span></td>
+      <td>${canOpen(r) ? `<button class="lot-toggle" data-n="${esc(r.name)}" aria-expanded="${openLots.has(r.name)}" title="Show purchases">${openLots.has(r.name) ? '▾' : '▸'}</button>` : ''}<button class="nm" data-s="${esc(r.symbol)}" title="Price details and news">${esc(r.name)}</button><span class="sym">${esc(r.symbol)}<span class="exch">${q.exchange ? ' · ' + esc(q.exchange) : ''}${(r.lots || []).length > 1 ? ` · ${r.lots.length} buys` : ''}</span></span></td>
       <td class="${cls(r.dayPct)}"><span class="chip ${cls(r.dayPct)}">${arrow(r.dayPct)}${pct(r.dayPct)}</span>${r.dayAbs != null ? `<span class="sym">${signed(r.dayAbs)} kr.</span>` : ''}</td>
       <td class="${flash}">${q.price != null ? nf2.format(q.price) : '–'}<span class="sym">${esc(q.currency || '')}</span></td>
       <td>${spark(q.spark, q.prev_close)}</td>
       <td>${nf0.format(r.shares)}</td>
-      <td>${r.avg != null ? nf2.format(r.avg) : '–'}${r.rebuy ? `<span class="sym" title="What you paid when you bought back. Tax is worked out from this price">rebought ${nf2.format(r.rebuy.avg)}</span>` : ''}</td>
-      <td>${r.avgNative != null && q.currency && q.currency !== 'DKK' ? `${r.avgNativeEst ? '≈ ' : ''}${nf2.format(r.avgNative)} <span class="sym" style="display:inline">${esc(q.currency || '')}</span>${r.rebuy?.avg_native ? `<span class="sym">rebought ${nf2.format(r.rebuy.avg_native)}</span>` : ''}` : '–'}</td>
+      <td>${r.avg != null ? nf2.format(r.avg) : '–'}</td>
+      <td>${r.avgNative != null && q.currency && q.currency !== 'DKK' ? `${r.avgNativeEst ? '≈ ' : ''}${nf2.format(r.avgNative)} <span class="sym" style="display:inline">${esc(q.currency || '')}</span>` : '–'}</td>
       <td>${r.value != null ? nf0.format(r.value) : '–'}</td>
       <td class="${cls(r.pl)}">${signed(r.pl)}</td>
       <td class="${cls(r.plPct)}">${arrow(r.plPct)}${pct(r.plPct)}</td>
       <td>${r.dividends ? `${nf0.format(r.dividends)}<span class="sym">${nf2.format(r.dividends / r.shares)} kr./sh.</span>` : '–'}</td>
       <td style="text-align:left">${planCell(r)}</td>
       <td style="text-align:left">${analystCell(r)}</td>
-    </tr>${openLots.has(r.name) && (r.lots || []).length > 1 ? lotRows(r) : ''}`;
+    </tr>${openLots.has(r.name) && canOpen(r) ? lotRows(r) : ''}`;
   }).join('');
   const known = rs.filter(r => r.pl != null && !r.excluded);
   const pl = known.reduce((a, r) => a + r.pl, 0), cost = known.reduce((a, r) => a + r.cost, 0);
