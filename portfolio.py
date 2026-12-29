@@ -145,6 +145,14 @@ def merge_manual(txs, manual, account="depot", accounts=None):
 REBUY_DAYS = 30   # sold out and bought again within this many days: the first purchase price is kept for display
 
 
+def _first_price(o):
+    """Average price for display: shares bought back at their first price, extra shares at what they cost."""
+    n = o["back"] + o["extra"]
+    known = o["native"] is not None and (o["extra_native"] is not None)
+    return {"shares": n, "avg": (o["back"] * o["price"] + o["extra_cost"]) / n,
+            "avg_native": (o["back"] * o["native"] + o["extra_native"]) / n if known else None}
+
+
 def build_positions(txs, opening):
     """Average-cost positions in DKK. Returns (positions, warnings)."""
     pos = {}
@@ -182,7 +190,20 @@ def build_positions(txs, opening):
             if p["shares"] < 1e-9:
                 p["since"] = t["date"]   # start of the current holding period
                 c = p["closed"]
-                p["orig"] = c if c and (t["date"] - c["sold"]).days <= REBUY_DAYS else None
+                p["orig"] = None
+                if c and c["avg"] and (t["date"] - c["sold"]).days <= REBUY_DAYS:
+                    p["orig"] = {"price": c["avg"], "native": c["avg_native"], "sold_shares": c["shares"],
+                                 "sold": c["sold"], "result": c["result"], "left": c["shares"],
+                                 "back": 0.0, "extra": 0.0, "extra_cost": 0.0, "extra_native": 0.0}
+            o = p["orig"]
+            if o:
+                back = min(t["qty"], o["left"]) if (t["date"] - o["sold"]).days <= REBUY_DAYS else 0.0
+                extra = t["qty"] - back
+                o["left"] -= back
+                o["back"] += back
+                o["extra"] += extra
+                o["extra_cost"] += -t["amount"] * extra / t["qty"]
+                o["extra_native"] += extra * (t["price"] or 0)
             p["shares"] += t["qty"]
             p["cost"] += -t["amount"]
             p["cost_native"] += t["qty"] * (t["price"] or 0)   # price excl. fees, original currency
@@ -193,7 +214,12 @@ def build_positions(txs, opening):
             avg = p["cost"] / p["shares"] if p["shares"] else 0.0
             before = {"shares": p["shares"], "avg": avg if p["cost_known"] else None,
                       "avg_native": p["cost_native"] / p["shares"] if p["native_known"] and p["shares"] else None,
-                      "since": p["since"], "result": t["amount"] - avg * qty if p["cost_known"] else None}
+                      "result": t["amount"] - avg * qty if p["cost_known"] else None}
+            if p["orig"]:
+                before.update(_first_price(p["orig"]))
+                keep = max(0.0, 1 - qty / p["shares"]) if p["shares"] else 0.0
+                for k in ("back", "extra", "extra_cost", "extra_native"):
+                    p["orig"][k] *= keep
             if p["cost_known"]:
                 p["realised"] += t["amount"] - avg * qty
             p["cost"] -= avg * qty
@@ -212,7 +238,7 @@ def build_positions(txs, opening):
             if p["shares"] < 1e-9:
                 # Sold out. Remember the purchase price in case the stock is bought back; after
                 # several rounds the first one still counts. Display only: tax uses the new cost.
-                p["closed"] = {**(p["orig"] or before), "sold": t["date"], "result": before["result"]}
+                p["closed"] = {**before, "sold": t["date"]}
                 p["orig"] = None
                 p["shares"], p["cost"], p["since"], p["lots"] = 0.0, 0.0, None, []
                 p["cost_native"], p["native_known"] = 0.0, True
@@ -507,9 +533,8 @@ def snapshot(include_history, exclude=(), pid=None):
             "realised": p["realised"], "dividends": p["dividends"],
             "since": p["since"].isoformat() if p["since"] else None,
             "lots": p["lots"],
-            "orig": {**p["orig"], "sold": p["orig"]["sold"].isoformat(),
-                     "since": p["orig"]["since"].isoformat() if p["orig"]["since"] else None}
-                    if p["orig"] and p["orig"]["avg"] else None,
+            "orig": {**p["orig"], **_first_price(p["orig"]), "sold": p["orig"]["sold"].isoformat()}
+                    if p["orig"] else None,
             "avg_native": p["cost_native"] / p["shares"] if p["native_known"] and p["shares"] else None,
             "quote": q,
         }
