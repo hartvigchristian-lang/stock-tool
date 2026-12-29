@@ -16,3 +16,10 @@ After changing trades or adding a bank export on the Mac:
 
 Prices: Yahoo Finance. Not investment advice: the plan section applies generic rules you set in
 config.json.
+
+## Tax per year
+
+`tax.py` estimates Danish tax per calendar year. Give a trade `"account": "ask"` if it was made in an
+aktiesparekonto; `"account"` at the top of a portfolio file sets the default (`"depot"` or `"ask"`), and
+`"accounts": {"<depot number>": "ask"}` maps depot numbers from the bank export. List funds taxed
+mark-to-market in the ordinary account under `"mark_to_market"`. Add each new year's limit to `LIMITS` in `tax.py`.

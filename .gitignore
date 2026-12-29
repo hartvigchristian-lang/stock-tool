@@ -5,6 +5,7 @@
 !/.github/
 !/README.md
 !/portfolio.py
+!/tax.py
 !/xlsx_reader.py
 !/crypto_box.py
 !/build_static.py

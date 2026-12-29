@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import tax
 from xlsx_reader import read_workbook, excel_date
 
 HERE = Path(__file__).resolve().parent
@@ -35,6 +36,7 @@ COL_PRICE = "Kurs"
 COL_AMOUNT = "Afreg. beløb"
 COL_STATUS = "Status"
 COL_TYPE = "Ordretype"
+COL_DEPOT = "Depot"
 DIVIDEND = "Udbytte"
 COMPLETED = "Gennemført"
 
@@ -62,6 +64,8 @@ def load_config(pid=None):
         cfg["manual_transactions"] = []
         cfg["core"] = []
         cfg["core_split"] = {}
+        cfg["account"] = "depot"
+        cfg["accounts"] = {}
         cfg.update(sub)
         cfg["_pid"] = pid
     return cfg
@@ -98,31 +102,42 @@ def read_transactions(path):
             "amount": float(row[idx[COL_AMOUNT]] or 0),
             "currency": row[ccy_col] or "DKK",
             "type": str(row[idx[COL_TYPE]] or "").strip(),
+            "depot": str(row[idx[COL_DEPOT]] or "").strip() if COL_DEPOT in idx else "",
         })
     txs.sort(key=lambda t: t["date"])
     return txs
 
 
-def merge_manual(txs, manual):
+def merge_manual(txs, manual, account="depot", accounts=None):
     """Add trades from config.json that aren't in the bank export yet.
 
     A manual trade is skipped once the export has one with the same date, name and qty.
     Sells have a negative qty; amount_dkk is the settlement amount (positive number).
+
+    Every trade gets an account for the tax overview: "depot" (ordinary) or "ask"
+    (aktiesparekonto). It comes from the manual trade's "account", else from the bank's
+    depot number via config "accounts" {"number": "ask"}, else from config "account".
     """
-    seen = {(t["date"], t["name"], t["qty"]) for t in txs}
-    out = list(txs)
+    out = [{**t, "account": (accounts or {}).get(t.get("depot"), account)} for t in txs]
+    for t in out:
+        t.pop("depot", None)
+    seen = {(t["date"], t["name"], t["qty"]): t for t in out}
     for m in manual:
         d = datetime.strptime(m["date"], "%Y-%m-%d").date()
         qty = float(m["qty"])
+        acct = m.get("account", account)
         if (d, m["name"], qty) in seen:
+            if "account" in m:
+                seen[(d, m["name"], qty)]["account"] = acct
             continue
         amount = abs(float(m["amount_dkk"]))
         if m.get("type") == "dividend":   # qty = shares the dividend was paid on
             out.append({"date": d, "name": m["name"], "qty": qty, "price": 0.0, "amount": amount,
-                        "currency": "DKK", "type": DIVIDEND})
+                        "currency": "DKK", "type": DIVIDEND, "account": acct})
             continue
         out.append({"date": d, "name": m["name"], "qty": qty, "price": float(m.get("price") or 0),
-                    "amount": amount if qty < 0 else -amount, "currency": "DKK", "type": "Manual"})
+                    "amount": amount if qty < 0 else -amount, "currency": "DKK", "type": "Manual",
+                    "account": acct})
     out.sort(key=lambda t: t["date"])
     return out
 
@@ -265,6 +280,19 @@ def fetch_history(symbol, start):
         if c is not None:
             out[datetime.fromtimestamp(t).date()] = c * mult
     return out
+
+
+def fetch_month_close(symbol, day):
+    """Last close of the day's month. Yahoo keeps monthly closes for funds it has no daily history for."""
+    d = _yahoo_chart(symbol, "5y", "1mo", HISTORY_TTL)
+    mult, _ = _scale(d["meta"].get("currency", "DKK"))
+    closes = d.get("indicators", {}).get("quote", [{}])[0].get("close") or []
+    for t, c in zip(d.get("timestamp") or [], closes):
+        # Bars are stamped at the start of the month; half a day covers time-zone differences.
+        b = datetime.utcfromtimestamp(t + 43200)
+        if c is not None and (b.year, b.month) == (day.year, day.month):
+            return c * mult
+    return None
 
 
 DETAIL_TTL = 600        # seconds daily candles for the stock detail panel are reused
@@ -423,7 +451,8 @@ def snapshot(include_history, exclude=(), pid=None):
     if cfg.get("transactions_file"):
         path = HERE / os.path.expanduser(cfg["transactions_file"])
         txs = read_transactions(path)
-    txs = merge_manual(txs, cfg.get("manual_transactions", []))
+    txs = merge_manual(txs, cfg.get("manual_transactions", []),
+                       cfg.get("account", "depot"), cfg.get("accounts"))
     positions, warnings = build_positions(txs, cfg.get("opening_positions", {}))
     tickers = cfg.get("tickers", {})
 
@@ -529,6 +558,7 @@ def snapshot(include_history, exclude=(), pid=None):
         "warnings": warnings,
         "transactions": [{**t, "date": t["date"].isoformat()} for t in reversed(txs)],
     }
+    result["tax"] = _safe(lambda _: build_tax(txs, cfg, tickers))("tax overview")
     if include_history:
         result["history"] = build_history(txs, positions, tickers, cfg.get("opening_positions", {}), set(exclude))
         result["signals"] = build_signals({n: tickers[n] for n in held},
@@ -541,6 +571,32 @@ def snapshot(include_history, exclude=(), pid=None):
         result["candidates"] = build_screen(cfg.get("screen", {}), set(symbols))
         result["fund_candidates"] = build_fund_screen(cfg.get("screen", {}).get("funds", {}), set(symbols))
     return result
+
+
+def build_tax(txs, cfg, tickers):
+    """Tax per year and account (see tax.py), with year-end values from daily closes."""
+    today = datetime.now(ZoneInfo("Europe/Copenhagen")).date()
+    since = date(min(t["date"] for t in txs).year, 1, 1) if txs else today
+
+    def series(symbol, day):
+        if day >= today:
+            q = _safe(fetch_quote)(symbol)
+            return (q["price"], q["currency"]) if q else None
+        hist = _safe(lambda s: fetch_history(s, since))(symbol) or {}
+        # The last close on or before the day; more than 10 days old means the price is missing.
+        days = [d for d in hist if d <= day and (day - d).days <= 10]
+        q = _safe(fetch_quote)(symbol)
+        close = hist[max(days)] if days else _safe(lambda s: fetch_month_close(s, day))(symbol)
+        return (close, q["currency"]) if close and q else None
+
+    def price(name, day):
+        hit = series(tickers[name], day) if name in tickers else None
+        if not hit or hit[1] == "DKK":
+            return hit and hit[0]
+        rate = series(fx_symbol(hit[1]), day)
+        return hit[0] * rate[0] if rate else None
+
+    return tax.overview(txs, cfg.get("opening_positions", {}), set(cfg.get("mark_to_market", [])), price, today)
 
 
 # --------------------------------------------------------------------------- technical signals

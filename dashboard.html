@@ -311,6 +311,17 @@ input.incl { accent-color: var(--accent); }
 .plan-rules code { font-family: var(--mono); }
 .warn { border-radius: 16px; }
 
+/* Tax per year */
+.tax-t { margin-top: 12px; }
+.tax-t th { cursor: default; }
+.tax-t td:first-child { white-space: normal; min-width: 170px; }
+@media (max-width: 520px) { .tax-t th, .tax-t td { padding: 8px 5px; } .tax-t td:first-child { min-width: 128px; } }
+.tax-t tr.sum td { font-family: var(--display); font-weight: 800; font-size: 15px; }
+.tax-t tr.sep td { font-family: var(--mono); font-size: 9.5px; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); padding-top: 18px; }
+.tax-h { font-family: var(--display); font-size: 15px; font-weight: 800; margin: 26px 0 10px; }
+.tax-h:first-child { margin-top: 0; }
+#tax details { margin-top: 12px; } #tax details summary { font-size: 13px; cursor: pointer; }
+
 /* Stock detail */
 dialog.sd { border-radius: 26px; border: 1px solid var(--border); }
 dialog.sd::backdrop { background: rgba(5,5,10,.55); backdrop-filter: blur(6px); }
@@ -421,6 +432,11 @@ dialog.sd::backdrop { background: rgba(5,5,10,.55); backdrop-filter: blur(6px); 
         <tfoot></tfoot>
       </table>
     </div>
+  </section>
+
+  <section class="card" style="margin-bottom:12px;display:none" id="tax">
+    <h2>Tax per year</h2>
+    <div id="tax-body"></div>
   </section>
 
   <section class="card" style="margin-bottom:12px" id="plan">
@@ -733,6 +749,7 @@ function render() {
 
   const plan = computePlan(rs, total);
   renderHoldings(all, total);
+  renderTax();
   renderPlan(plan, total);
   renderLevels(rs, total, plan);
   renderScreen(rs, total, plan);
@@ -1046,6 +1063,78 @@ function renderPlan(plan, total) {
       Share counts are rounded; check prices, fees and tax (aktieindkomst) before trading.</p>`;
 }
 
+
+// ---------- tax per year (computed in tax.py; ordinary account and aktiesparekonto are taxed separately)
+function renderTax() {
+  const t = data.tax;
+  const box = $('#tax');
+  box.style.display = t && (t.depot || t.ask) ? '' : 'none';
+  if (box.style.display) return;
+  const num = v => Math.abs(v) < 0.5 ? '0' : nf0.format(v).replace('-', '−');
+  const sgn = v => Math.abs(v) < 0.5 ? '0' : `<span class="${cls(v)}">${signed(v)}</span>`;
+  const stat = (label, v, sub) => `<div class="plan-stat"><div class="label">${label}</div><div class="v">${v}</div><div class="sub">${sub}</div></div>`;
+  const table = (ys, body) => `<div class="table-wrap"><table class="tax-t"><thead><tr><th>DKK</th>${
+    ys.map(y => `<th>${y.year}${y.final ? '' : ' so far'}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>`;
+  const row = (ys, label, f, sum) => `<tr${sum ? ' class="sum"' : ''}><td>${label}</td>${ys.map(y => `<td>${y.missing.length ? '–' : f(y)}</td>`).join('')}</tr>`;
+  const sep = (ys, label) => `<tr class="sep"><td colspan="${ys.length + 1}">${label}</td></tr>`;
+  const per = y => `<details><summary>${y.year} by security</summary><div class="table-wrap"><table class="tax-t"><tbody>${
+    Object.entries(y.by).sort((a, b) => b[1] - a[1]).map(([n, v]) => `<tr><td>${esc(n)}</td><td>${sgn(v)}</td></tr>`).join('')}</tbody></table></div></details>`;
+  const miss = ys => ys.filter(y => y.missing.length).map(y => `<div class="warn">No year-end price for ${y.missing.map(esc).join(', ')} (${y.year}), so that year can't be worked out.</div>`).join('');
+  let h = '';
+
+  if (t.depot && t.depot.length) {
+    const ys = [...t.depot].reverse(), c = ys[0], ok = !c.missing.length;
+    h += `<div class="tax-h">Ordinary account (depot)</div>${miss(ys)}`;
+    if (ok) h += `<div class="plan-grid">
+      ${stat(`Tax ${c.year}${c.final ? '' : ' so far'}`, kr(c.tax), `on ${kr(c.taxable)} share income`)}
+      ${stat(c.to_pay < 0 ? 'Expected back' : 'Left to pay', kr(Math.abs(c.to_pay)), `after ${kr(c.withheld)} already withheld from dividends`)}
+      ${stat('Unrealised, not taxed yet', signed(c.unrealised) + ' kr.', `selling everything now changes the tax by ${signed(c.tax_if_sold)} kr.`)}
+    </div>`;
+    h += table(ys, sep(ys, 'Realised: taxed this year')
+      + row(ys, 'Gains on shares sold', y => sgn(y.gains))
+      + row(ys, 'Losses on shares sold', y => sgn(y.losses))
+      + row(ys, 'Dividends before tax', y => sgn(y.dividends))
+      + (ys.some(y => y.funds) ? row(ys, 'Index funds, change in value (taxed every year)', y => sgn(y.funds)) : '')
+      + (ys.some(y => y.carry_in) ? row(ys, 'Loss from earlier years', y => sgn(y.carry_in)) : '')
+      + row(ys, 'Share income', y => sgn(y.taxable), true)
+      + row(ys, 'Tax (27 % / 42 %)', y => num(y.tax))
+      + row(ys, 'Already withheld from dividends', y => num(-y.withheld))
+      + row(ys, 'Left to pay (minus = back)', y => num(y.to_pay), true)
+      + (ys.some(y => y.carry_out) ? row(ys, 'Loss left for spouse / later years', y => num(y.carry_out)) : '')
+      + sep(ys, 'Unrealised: taxed only when sold')
+      + row(ys, 'Gain or loss on shares held at year end', y => sgn(y.unrealised))
+      + row(ys, 'Change in tax if it had all been sold', y => sgn(-y.tax_if_sold).replace(/[+−]/, m => m === '+' ? '−' : '+')));
+    if (ok) h += per(c);
+    h += `<p class="plan-rules">27 % up to ${kr(c.limit)} of share income per person${c.limit_known ? '' : ` (latest known limit; ${c.year} is not entered yet)`}, 42 % above. Average-cost method.
+      Trades before ${new Date(t.since).toLocaleDateString('da-DK')} are not in the bank export, so the first year may be incomplete. Losses only count if Skat has your purchases on record.</p>`;
+  }
+
+  if (t.ask && t.ask.length) {
+    const ys = [...t.ask].reverse(), c = ys[0], ok = !c.missing.length;
+    h += `<div class="tax-h">Share savings account (aktiesparekonto)</div>${miss(ys)}`;
+    if (ok) h += `<div class="plan-grid">
+      ${stat(`To pay in February ${c.year + 1}`, kr(c.tax), c.final ? `17 % of the ${c.year} return` : 'if the year ended at the current prices')}
+      ${stat(`Return ${c.year}${c.final ? '' : ' so far'}`, signed(c.return) + ' kr.', 'price changes and dividends, sold or not')}
+      ${c.carry_out < -0.5 ? stat('Loss carried forward', num(c.carry_out) + ' kr.', 'set off against later years on this account') : ''}
+    </div>`;
+    h += table(ys, row(ys, 'Value at start of year', y => num(y.start))
+      + row(ys, 'Bought', y => num(y.bought))
+      + row(ys, 'Sold', y => num(y.sold))
+      + row(ys, 'Dividends', y => num(y.dividends))
+      + row(ys, 'Value at year end / now', y => num(y.end))
+      + row(ys, 'Return for the year', y => sgn(y.return), true)
+      + (ys.some(y => y.carry_in) ? row(ys, 'Loss from earlier years', y => sgn(y.carry_in)) : '')
+      + row(ys, 'Tax, 17 %', y => num(y.tax), true)
+      + row(ys, 'Charged by the bank', y => `Feb ${y.year + 1}`));
+    if (ok) h += per(c);
+    h += `<p class="plan-rules">Return = value at year end − value at start − bought + sold + dividends. All of it is taxed at 17 %, whether you sell or not; the bank charges the account, usually in February.
+      Interest on cash in the account and foreign dividend tax are not included.</p>`;
+  }
+  // Refreshing the numbers must not close a list the user has opened.
+  const open = [...box.querySelectorAll('details')].map(d => d.open);
+  $('#tax-body').innerHTML = h + '<p class="plan-rules">An estimate, not tax advice. The final figures come from the bank and Skat.</p>';
+  box.querySelectorAll('details').forEach((d, i) => { d.open = !!open[i]; });
+}
 
 // ---------- price levels & timing (rules under "timing" in config.json)
 const TIMING = {
