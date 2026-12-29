@@ -707,6 +707,7 @@ function rows() {
       dayAbs: h.value_prev != null && value != null ? value - h.value_prev : null,
       dayPct: h.traded_today === false ? 0 : q.prev_close ? q.price / q.prev_close - 1 : null,
       pl, plPct: pl != null && h.cost ? pl / h.cost : null,
+      origPct: h.orig && value != null ? value / h.shares / h.orig.avg - 1 : null,   // vs. the price before the sale and rebuy
       excluded: excluded.has(h.name),
       cons: consensus[h.symbol] || null,
       consMean: consensus[h.symbol]?.mean ?? null,
@@ -1493,11 +1494,11 @@ function renderHoldings(rs, total) {
       <td class="${flash}">${q.price != null ? nf2.format(q.price) : '–'}<span class="sym">${esc(q.currency || '')}</span></td>
       <td>${spark(q.spark, q.prev_close)}</td>
       <td>${nf0.format(r.shares)}</td>
-      <td>${r.avg != null ? nf2.format(r.avg) : '–'}</td>
-      <td>${r.avgNative != null && q.currency && q.currency !== 'DKK' ? `${r.avgNativeEst ? '≈ ' : ''}${nf2.format(r.avgNative)} <span class="sym" style="display:inline">${esc(q.currency || '')}</span>` : '–'}</td>
+      <td>${r.avg != null ? nf2.format(r.avg) : '–'}${r.orig ? `<span class="sym" title="Your average cost before you sold and bought back">first ${nf2.format(r.orig.avg)}</span>` : ''}</td>
+      <td>${r.avgNative != null && q.currency && q.currency !== 'DKK' ? `${r.avgNativeEst ? '≈ ' : ''}${nf2.format(r.avgNative)} <span class="sym" style="display:inline">${esc(q.currency || '')}</span>${r.orig?.avg_native ? `<span class="sym">first ${nf2.format(r.orig.avg_native)}</span>` : ''}` : '–'}</td>
       <td>${r.value != null ? nf0.format(r.value) : '–'}</td>
       <td class="${cls(r.pl)}">${signed(r.pl)}</td>
-      <td class="${cls(r.plPct)}">${arrow(r.plPct)}${pct(r.plPct)}</td>
+      <td class="${cls(r.plPct)}">${arrow(r.plPct)}${pct(r.plPct)}${r.origPct != null ? `<span class="sym" title="Price now compared with your average cost before you sold and bought back">first ${pct(r.origPct)}</span>` : ''}</td>
       <td>${r.dividends ? `${nf0.format(r.dividends)}<span class="sym">${nf2.format(r.dividends / r.shares)} kr./sh.</span>` : '–'}</td>
       <td style="text-align:left">${planCell(r)}</td>
       <td style="text-align:left">${analystCell(r)}</td>
@@ -1708,6 +1709,9 @@ function openDetail(sym) {
       ${stat('Day high', n2(d.day_high))}${stat('Day low', n2(d.day_low))}
       ${stat('Volume', vol(d.volume))}${stat('52-week range', `${n2(d.low52)} – ${n2(d.high52)}`)}
       ${stat('Your shares', nf0.format(r.shares))}${stat('Your P/L', `<span class="${cls(r.pl)}">${signed(r.pl)} kr. (${pct(r.plPct)})</span>`)}
+      ${r.orig ? stat('First bought at', `${nf2.format(r.orig.avg)} kr.<div class="sym">${r.orig.avg_native && ccy !== 'DKK' ? `${n2(r.orig.avg_native)} ${esc(ccy)} · ` : ''}${nf0.format(r.orig.shares)} shares</div>`)
+        + stat('Price now vs. first', `<span class="${cls(r.origPct)}">${pct(r.origPct)}</span>`)
+        + stat('Result when sold', `<span class="${cls(r.orig.result)}">${signed(r.orig.result)} kr.</span><div class="sym">${new Date(r.orig.sold).toLocaleDateString('da-DK')}</div>`) : ''}
       ${r.fx_effect != null ? stat('From the share price', `<span class="${cls(r.stock_effect)}">${signed(r.stock_effect)} kr.</span>`)
         + stat(`From ${esc(ccy)}/DKK`, `<span class="${cls(r.fx_effect)}">${signed(r.fx_effect)} kr.</span><div class="sym">${nf4.format(r.fx_buy)} → ${nf4.format(r.fx)}</div>`) : ''}
     </div>

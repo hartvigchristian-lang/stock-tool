@@ -142,6 +142,9 @@ def merge_manual(txs, manual, account="depot", accounts=None):
     return out
 
 
+REBUY_DAYS = 30   # sold out and bought again within this many days: the first purchase price is kept for display
+
+
 def build_positions(txs, opening):
     """Average-cost positions in DKK. Returns (positions, warnings)."""
     pos = {}
@@ -151,7 +154,7 @@ def build_positions(txs, opening):
         if name not in pos:
             pos[name] = {"name": name, "shares": 0.0, "cost": 0.0, "cost_known": True,
                          "realised": 0.0, "dividends": 0.0, "since": None, "lots": [],
-                         "cost_native": 0.0, "native_known": True}
+                         "cost_native": 0.0, "native_known": True, "orig": None, "closed": None}
         return pos[name]
 
     for name, o in opening.items():
@@ -178,6 +181,8 @@ def build_positions(txs, opening):
         if t["qty"] > 0:      # buy: settlement amount is negative and includes fees
             if p["shares"] < 1e-9:
                 p["since"] = t["date"]   # start of the current holding period
+                c = p["closed"]
+                p["orig"] = c if c and (t["date"] - c["sold"]).days <= REBUY_DAYS else None
             p["shares"] += t["qty"]
             p["cost"] += -t["amount"]
             p["cost_native"] += t["qty"] * (t["price"] or 0)   # price excl. fees, original currency
@@ -186,6 +191,9 @@ def build_positions(txs, opening):
         elif t["qty"] < 0:    # sell
             qty = -t["qty"]
             avg = p["cost"] / p["shares"] if p["shares"] else 0.0
+            before = {"shares": p["shares"], "avg": avg if p["cost_known"] else None,
+                      "avg_native": p["cost_native"] / p["shares"] if p["native_known"] and p["shares"] else None,
+                      "since": p["since"], "result": t["amount"] - avg * qty if p["cost_known"] else None}
             if p["cost_known"]:
                 p["realised"] += t["amount"] - avg * qty
             p["cost"] -= avg * qty
@@ -202,6 +210,10 @@ def build_positions(txs, opening):
                 if left <= 1e-9:
                     break
             if p["shares"] < 1e-9:
+                # Sold out. Remember the purchase price in case the stock is bought back; after
+                # several rounds the first one still counts. Display only: tax uses the new cost.
+                p["closed"] = {**(p["orig"] or before), "sold": t["date"], "result": before["result"]}
+                p["orig"] = None
                 p["shares"], p["cost"], p["since"], p["lots"] = 0.0, 0.0, None, []
                 p["cost_native"], p["native_known"] = 0.0, True
     return pos, warnings
@@ -495,6 +507,9 @@ def snapshot(include_history, exclude=(), pid=None):
             "realised": p["realised"], "dividends": p["dividends"],
             "since": p["since"].isoformat() if p["since"] else None,
             "lots": p["lots"],
+            "orig": {**p["orig"], "sold": p["orig"]["sold"].isoformat(),
+                     "since": p["orig"]["since"].isoformat() if p["orig"]["since"] else None}
+                    if p["orig"] and p["orig"]["avg"] else None,
             "avg_native": p["cost_native"] / p["shares"] if p["native_known"] and p["shares"] else None,
             "quote": q,
         }
