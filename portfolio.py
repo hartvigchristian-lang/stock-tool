@@ -142,11 +142,11 @@ def merge_manual(txs, manual, account="depot", accounts=None):
     return out
 
 
-REBUY_DAYS = 30   # sold out and bought again within this many days: the first purchase price is kept for display
+REBUY_DAYS = 30   # sold out and bought again within this many days: counted as never sold (tax.py does count the sale)
 
 
 def _first_price(o):
-    """Average price for display: shares bought back at their first price, extra shares at what they cost."""
+    """Average price as if never sold: shares bought back at their first price, extra shares at what they cost."""
     n = o["back"] + o["extra"]
     known = o["native"] is not None and (o["extra_native"] is not None)
     return {"shares": n, "avg": (o["back"] * o["price"] + o["extra_cost"]) / n,
@@ -154,7 +154,11 @@ def _first_price(o):
 
 
 def build_positions(txs, opening):
-    """Average-cost positions in DKK. Returns (positions, warnings)."""
+    """Average-cost positions in DKK. Returns (positions, warnings).
+
+    A stock that was sold out and bought back within REBUY_DAYS keeps its first purchase price:
+    the gain on that sale stays in the holding's P/L instead of counting as realised.
+    """
     pos = {}
     warnings = []
 
@@ -192,8 +196,9 @@ def build_positions(txs, opening):
                 c = p["closed"]
                 p["orig"] = None
                 if c and c["avg"] and (t["date"] - c["sold"]).days <= REBUY_DAYS:
-                    p["orig"] = {"price": c["avg"], "native": c["avg_native"], "sold_shares": c["shares"],
-                                 "sold": c["sold"], "result": c["result"], "left": c["shares"],
+                    p["since"] = c["since"]
+                    p["orig"] = {"buys": [], "first_buys": c["buys"], "price": c["avg"], "native": c["avg_native"], "sold_shares": c["shares"],
+                                 "sold": c["sold"], "bought_back": t["date"], "left": c["shares"],
                                  "back": 0.0, "extra": 0.0, "extra_cost": 0.0, "extra_native": 0.0}
             o = p["orig"]
             if o:
@@ -204,6 +209,9 @@ def build_positions(txs, opening):
                 o["extra"] += extra
                 o["extra_cost"] += -t["amount"] * extra / t["qty"]
                 o["extra_native"] += extra * (t["price"] or 0)
+                # Purchases behind the first price, to split P/L into share price and currency.
+                o["buys"] += [{**b, "qty": b["qty"] * back / o["sold_shares"]} for b in o["first_buys"]]
+                o["buys"].append({"date": t["date"].isoformat(), "qty": extra, "price": t["price"]})
             p["shares"] += t["qty"]
             p["cost"] += -t["amount"]
             p["cost_native"] += t["qty"] * (t["price"] or 0)   # price excl. fees, original currency
@@ -214,7 +222,8 @@ def build_positions(txs, opening):
             avg = p["cost"] / p["shares"] if p["shares"] else 0.0
             before = {"shares": p["shares"], "avg": avg if p["cost_known"] else None,
                       "avg_native": p["cost_native"] / p["shares"] if p["native_known"] and p["shares"] else None,
-                      "result": t["amount"] - avg * qty if p["cost_known"] else None}
+                      "since": p["since"], "buys": (p["orig"] or {}).get("buys") or
+                      [{k: l[k] for k in ("date", "qty", "price")} for l in p["lots"]]}
             if p["orig"]:
                 before.update(_first_price(p["orig"]))
                 keep = max(0.0, 1 - qty / p["shares"]) if p["shares"] else 0.0
@@ -237,11 +246,21 @@ def build_positions(txs, opening):
                     break
             if p["shares"] < 1e-9:
                 # Sold out. Remember the purchase price in case the stock is bought back; after
-                # several rounds the first one still counts. Display only: tax uses the new cost.
+                # several rounds the first one still counts.
                 p["closed"] = {**before, "sold": t["date"]}
                 p["orig"] = None
                 p["shares"], p["cost"], p["since"], p["lots"] = 0.0, 0.0, None, []
                 p["cost_native"], p["native_known"] = 0.0, True
+
+    for p in pos.values():
+        if p["orig"]:
+            first = _first_price(p["orig"])
+            p["orig"]["rebuy_avg"] = p["cost"] / p["shares"]
+            p["orig"]["rebuy_native"] = p["cost_native"] / p["shares"]
+            p["realised"] -= p["cost"] - first["avg"] * p["shares"]
+            p["cost"] = first["avg"] * p["shares"]
+            p["native_known"] = first["avg_native"] is not None
+            p["cost_native"] = (first["avg_native"] or 0.0) * p["shares"]
     return pos, warnings
 
 
@@ -509,7 +528,7 @@ def snapshot(include_history, exclude=(), pid=None):
     fx_prev = {"DKK": 1.0, **{c: q["prev_close"] or q["price"] for c, q in fx_quotes.items() if q}}
 
     # Daily exchange rates back to the oldest foreign purchase, to split P/L into stock and currency.
-    buy_dates = [date.fromisoformat(l["date"]) for n, p in held.items() for l in p["lots"]
+    buy_dates = [date.fromisoformat(l["date"]) for n, p in held.items() for l in (p["orig"] or {}).get("buys", p["lots"])
                  if l["date"] and (quotes.get(tickers[n]) or {}).get("currency", "DKK") != "DKK"]
     fx_hist = {}
     if buy_dates:
@@ -533,8 +552,10 @@ def snapshot(include_history, exclude=(), pid=None):
             "realised": p["realised"], "dividends": p["dividends"],
             "since": p["since"].isoformat() if p["since"] else None,
             "lots": p["lots"],
-            "orig": {**p["orig"], **_first_price(p["orig"]), "sold": p["orig"]["sold"].isoformat()}
-                    if p["orig"] else None,
+            "rebuy": {"avg": p["orig"]["rebuy_avg"], "avg_native": p["orig"]["rebuy_native"],
+                      "sold": p["orig"]["sold"].isoformat(), "date": p["orig"]["bought_back"].isoformat(),
+                      **{k: p["orig"][k] for k in ("price", "back", "extra", "extra_cost")}}
+                     if p["orig"] else None,
             "avg_native": p["cost_native"] / p["shares"] if p["native_known"] and p["shares"] else None,
             "quote": q,
         }
@@ -554,13 +575,15 @@ def snapshot(include_history, exclude=(), pid=None):
                 new = [l for l in p["lots"] if l["date"] == today_iso and l["remaining"] > 0]
                 new_qty = sum(l["remaining"] for l in new)
                 new_cost = sum(l["cost"] * l["remaining"] / l["qty"] for l in new)
+                if new and p["orig"] and p["orig"]["sold"] == today_dk:   # sold and bought back today: held all day
+                    new_qty, new_cost = p["orig"]["extra"], p["orig"]["extra_cost"]
                 row["value_prev"] = ((p["shares"] - new_qty) * q["prev_close"] * fx_prev[q["currency"]]
                                      + new_cost)
             row["fx"] = rate
             # Currency effect: the purchase amount in the stock's own currency, valued at today's rate
             # instead of the rate on each purchase day. Stock effect is the price move at today's rate.
             # What is left of the P/L is fees.
-            buys = [l for l in p["lots"] if l["date"] and l["price"]]
+            buys = [l for l in (p["orig"] or {}).get("buys", p["lots"]) if l["date"] and l["price"] and l["qty"]]
             native = sum(l["qty"] * l["price"] for l in buys)
             if q["currency"] != "DKK" and row["avg_native"] and native:
                 rates = [rate_on(q["currency"], date.fromisoformat(l["date"])) for l in buys]
@@ -886,16 +909,12 @@ def build_history(txs, positions, tickers, opening, exclude=frozenset()):
     ti = 0
     out = []
     for d in days:
+        before = ti
         while ti < len(trades) and trades[ti]["date"] <= d:
-            t = trades[ti]
-            if t["qty"] > 0:
-                shares[t["name"]] += t["qty"]
-                cost[t["name"]] += -t["amount"]
-            else:
-                avg = cost[t["name"]] / shares[t["name"]] if shares[t["name"]] else 0
-                cost[t["name"]] -= avg * -t["qty"]
-                shares[t["name"]] += t["qty"]
             ti += 1
+        if ti > before:   # same cost rules as the holdings table, as they stood that day
+            for n, p in build_positions(trades[:ti], held_at_start)[0].items():
+                shares[n], cost[n] = p["shares"], p["cost"]
         value = 0.0
         by = {}   # per stock [value, cost], so the browser can leave unticked stocks out
         for n in names:
